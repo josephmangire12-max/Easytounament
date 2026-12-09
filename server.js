@@ -8,7 +8,7 @@ const DEMO = E.DEMO_MONEY === '1';                       // test deposits withou
 const REVIEW_MS = +E.REVIEW_MS || 24 * 3600 * 1000;      // complaint window before prizes are released
 const TICK_MS = +E.TICK_MS || 30000, BASE = (E.PUBLIC_URL || '').trim().replace(/\/$/, '');
 const SUPPORT = (E.SUPPORT_KEY || '').trim(), STRIPE = (E.STRIPE_SECRET_KEY || '').trim(), WH = (E.STRIPE_WEBHOOK_SECRET || '').trim();
-const CALL_MS = +E.CALL_MS || 15000, VERSION = '2026-11-20.8';
+const CALL_MS = +E.CALL_MS || 15000, VERSION = '2026-11-21.1';
 const OAI_KEY = (E.OPENAI_API_KEY || '').trim(), OAI_BASE = (E.OPENAI_API_BASE || 'https://api.openai.com/v1').trim().replace(/\/$/, ''), OAI_MODEL = (E.OPENAI_IMAGE_MODEL || 'gpt-image-1').trim(), AI_LIMIT = +E.AI_DAILY_LIMIT || 8;
 const SB_URL = ((E.SUPABASE_URL || '').trim()).replace(/\/$/, ''), SB_KEY = (E.SUPABASE_PUBLISHABLE_KEY || '').trim(), JWKS_URL = E.SUPABASE_JWKS_URL || (SB_URL ? SB_URL + '/auth/v1/.well-known/jwks.json' : '');
 const AUTH_LOCAL = E.AUTH_LOCAL !== undefined ? E.AUTH_LOCAL === '1' : !SB_URL;      // local email+password only when Supabase is not configured
@@ -16,12 +16,15 @@ const ADS_CLIENT = E.ADSENSE_CLIENT || '', ADS_SLOT = E.ADSENSE_SLOT || '';
 const FLW = (E.FLW_SECRET_KEY || '').trim(), FLW_HASH = (E.FLW_SECRET_HASH || '').trim(), FLW_BASE = (E.FLW_API_BASE || 'https://api.flutterwave.com/v3').replace(/\/$/, '');
 const RATE = +E.USD_TZS_RATE || 0, FEE = Math.max(0, +E.DEPOSIT_FEE_PCT || 0) / 100;   // RATE: TZS per 1 USD (include your margin). FEE: optional % added to what the payer is charged
 const PPID = (E.PAYPAL_CLIENT_ID || '').trim(), PPSEC = (E.PAYPAL_CLIENT_SECRET || '').trim(), PPBASE = (E.PAYPAL_API_BASE || 'https://api-m.paypal.com').trim().replace(/\/$/, ''), PPWH = (E.PAYPAL_WEBHOOK_ID || '').trim(), PP = !!(PPID && PPSEC);
-function methodsList() {   // what the deposit screen may offer, based on which providers are configured
+function methodsList(wallet) {   // what the deposit screen may offer, based on which providers are configured
   if (E.PAY_PROVIDER === 'demo') return [{ id: 'demo', label: 'Test deposit (demo money)' }];
-  const m = []; if (DEMO) m.push({ id: 'demo', label: 'Test deposit (demo money, no real payment)' }); if (PP) m.push({ id: 'paypal', label: 'PayPal (cards, and Google Pay where available)' });
-  if (FLW || STRIPE) m.push({ id: 'card', label: 'Visa / Mastercard' }); if (FLW && RATE) m.push({ id: 'mobile', label: 'Mobile money (Tanzania, TZS)' }); return m;
+  const m = [];
+  if (wallet === 'TZS') { if (DEMO) m.push({ id: 'demo', label: 'Test deposit (demo money, no real payment)' }); if (FLW) { m.push({ id: 'mobile', label: 'Mobile money (M-Pesa, Tigo, Airtel)' }); m.push({ id: 'card', label: 'Visa / Mastercard (TSh)' }); } return m; }
+  if (DEMO) m.push({ id: 'demo', label: 'Test deposit (demo money, no real payment)' }); if (PP) m.push({ id: 'paypal', label: 'PayPal (cards, and Google Pay where available)' });
+  if (FLW || STRIPE) m.push({ id: 'card', label: 'Visa / Mastercard' }); if (FLW && RATE) m.push({ id: 'mobile', label: 'Mobile money (pay in TSh, get USD)' }); return m;
 }
-function depositRoute(m) {
+function depositRoute(m, wallet) {
+  if (wallet === 'TZS') { if (E.PAY_PROVIDER === 'demo' || (m === 'demo' && DEMO) || (DEMO && !FLW)) return 'demo'; if (FLW && (m === 'mobile' || m === 'card')) return 'flutterwave'; throw new HttpErr(503, 'TSh deposits are not available yet'); }
   if (E.PAY_PROVIDER === 'demo' || (m === 'demo' && DEMO)) return 'demo'; if (m === 'paypal' && PP) return 'paypal'; if (m === 'mobile' && FLW && RATE) return 'flutterwave';
   if (m === 'card' && FLW) return 'flutterwave'; if (m === 'card' && STRIPE) return 'stripe'; if (DEMO && !FLW && !STRIPE && !PP) return 'demo';
   throw new HttpErr(503, 'This payment method is not available yet');
@@ -60,6 +63,7 @@ function backup() {
 }
 setInterval(() => { try { backup(); } catch (e) { console.error('backup failed', e); } }, 6 * 3600 * 1000).unref?.();
 try { db.exec('ALTER TABLE users ADD COLUMN sb_id TEXT'); } catch { }
+for (const q of ["ALTER TABLE users ADD COLUMN country TEXT", "ALTER TABLE leagues ADD COLUMN cur TEXT DEFAULT 'USD'", "ALTER TABLE leagues ADD COLUMN scope TEXT DEFAULT 'intl'", "ALTER TABLE deposits ADD COLUMN wallet TEXT", "ALTER TABLE withdrawals ADD COLUMN cur TEXT DEFAULT 'USD'"]) { try { db.exec(q); } catch { } }
 try { db.exec('ALTER TABLE users ADD COLUMN stripe_customer TEXT'); } catch { }
 try { db.exec('ALTER TABLE deposits ADD COLUMN save INTEGER'); } catch { }
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_sb ON users(sb_id)');
@@ -76,14 +80,21 @@ const str = (s, n) => String(s == null ? '' : s).replace(/[\u0000-\u001f]/g, ' '
 const fmtD = t => new Date(t).toISOString().slice(0, 16).replace('T', ' ');
 
 // ---- ledger: every movement is two rows that sum to zero. Balances are always SUM(cents). ----
+// Two wallets: USD (cents) and TZS (whole shillings). Accounts for TZS carry the suffix @TZS, so USD accounts are unchanged.
+const CUR = { USD: { scale: 100, sym: '$', dec: 2, min: 100, max: 500000, wdMin: 500 }, TZS: { scale: 1, sym: 'TSh ', dec: 0, min: 1000, max: 20000000, wdMin: 10000 } };
+const sfx = cur => cur === 'TZS' ? '@TZS' : '', UA = (uid, cur) => 'user:' + uid + sfx(cur), LA = (code, cur) => 'league:' + code + sfx(cur), PLT = cur => 'platform' + sfx(cur), EXT = cur => 'ext' + sfx(cur), HW = cur => 'hold:withdraw' + sfx(cur);
+const curOf = a => String(a).endsWith('@TZS') ? 'TZS' : 'USD';
+const fmtM = (c, cur) => CUR[cur].sym + (c / CUR[cur].scale).toLocaleString('en-US', { minimumFractionDigits: CUR[cur].dec, maximumFractionDigits: CUR[cur].dec });
+const amt = (x, cur) => { const n = Math.round(Number(x) * CUR[cur].scale); if (!Number.isFinite(n) || n < CUR[cur].min || n > CUR[cur].max) throw new HttpErr(400, 'Amount must be between ' + fmtM(CUR[cur].min, cur) + ' and ' + fmtM(CUR[cur].max, cur)); return n; };
+const WD_DAILY_TZS = +E.WITHDRAW_DAILY_TZS || 2000000;
 const bal = a => get('SELECT COALESCE(SUM(cents),0) s FROM ledger WHERE account=?', a).s;
 function move(from, to, c, kind, ref, note) {
   if (!Number.isInteger(c) || c < 0) throw new HttpErr(400, 'Bad amount');
   if (c === 0) return;
-  if (from !== 'ext' && bal(from) < c) throw new HttpErr(402, 'Insufficient balance');
+  if (!from.startsWith('ext') && bal(from) < c) throw new HttpErr(402, 'Insufficient balance');
   const t = now(), q = 'INSERT INTO ledger(account,cents,kind,ref,note,created) VALUES(?,?,?,?,?,?)';
   run(q, from, -c, kind, ref, note, t); run(q, to, c, kind, ref, note, t);
-  if (to.startsWith('user:')) { const u = +to.slice(5), m = '$' + (c / 100).toFixed(2); if (kind === 'deposit') POST.push([u, { title: '💰 Deposit received', body: m + ' was added to your wallet', url: '/', tag: 'dep-' + ref }]); else if (kind === 'prize') POST.push([u, { title: '🏆 Prize paid: ' + m, body: note, url: '/?join=' + ref, tag: 'prize-' + ref }]); else if (kind === 'admin_fee') POST.push([u, { title: '💰 Admin fee paid: ' + m, body: note, url: '/?join=' + ref, tag: 'fee-' + ref }]); else if (kind === 'refund') POST.push([u, { title: '↩️ Refund: ' + m, body: note, url: '/', tag: 'ref-' + ref }]); }
+  if (to.startsWith('user:')) { const u = parseInt(to.slice(5), 10), m = fmtM(c, curOf(to)); if (kind === 'deposit') POST.push([u, { title: '💰 Deposit received', body: m + ' was added to your wallet', url: '/', tag: 'dep-' + ref }]); else if (kind === 'prize') POST.push([u, { title: '🏆 Prize paid: ' + m, body: note, url: '/?join=' + ref, tag: 'prize-' + ref }]); else if (kind === 'admin_fee') POST.push([u, { title: '💰 Admin fee paid: ' + m, body: note, url: '/?join=' + ref, tag: 'fee-' + ref }]); else if (kind === 'refund') POST.push([u, { title: '↩️ Refund: ' + m, body: note, url: '/', tag: 'ref-' + ref }]); }
 }
 const cents = x => { const n = Math.round(Number(x) * 100); if (!Number.isFinite(n) || n < 100 || n > 500000) throw new HttpErr(400, 'Amount must be between $1 and $5,000'); return n; };
 
@@ -160,6 +171,7 @@ function checkPin(u, pin) {   // call OUTSIDE a transaction so failures are reco
   }
   run('UPDATE users SET pin_fail=0 WHERE id=?', u.id);
 }
+const needCountry = u => { if (!u.country) throw new HttpErr(400, 'Choose your country in Settings first'); };
 const needSigned = u => { if (!u.sig_at) throw new HttpErr(403, 'Sign the agreement in Settings first'); };
 
 // ---- leagues ----
@@ -177,9 +189,10 @@ function view(r, uid, mode) {   // mode: 'light' | 'full' | 'public'
   const st = r.status === 'review' ? 'Review' : r.status === 'finished' ? 'Finished' : r.status === 'cancelled' ? 'Cancelled' : (d.started ? 'Active' : 'Upcoming');
   const players = r.mode ? slots.map(x => { const m = ms.find(y => y.user_id === x.user_id); return { id: c(x.id), name: m ? m.display : '', team: x.team, logo: x.logo || '', paid: !!x.user_id, pd: m && m.paid_at ? fmtD(m.paid_at) : '', slot: 1, open: !x.user_id }; }) : ms.map(m => ({ id: c('u' + m.user_id), name: m.display, team: m.team || '', logo: m.logo || '', paid: !!m.paid, pd: m.paid_at ? fmtD(m.paid_at) : '' })).concat(d.players || []);
   const o = { n: d.n, c: r.code, g: d.g, d: d.d, rules: d.rules || '', fmt: d.fmt || 'league', logo: d.logo || '', st, p: String(players.length), admin: isA && mode !== 'public' ? 1 : 0, mine: priv ? 1 : 0, mode: r.mode || undefined, started: !!d.started, ko: d.ko || 0, shared: true, joined: isM, dur: d.dur || 0, players, relAt: r.review_at || 0 };
-  if (r.mode === 'money') { o.fee = r.fee / 100; o.pot = bal('league:' + r.code) / 100; }
+  o.cur = r.cur || 'USD'; o.scope = r.scope || 'intl';
+  if (r.mode === 'money') { o.fee = r.fee / CUR[o.cur].scale; o.pot = bal(LA(r.code, r.cur)) / CUR[o.cur].scale; }
   if (r.rk && r.status === 'finished') { o.rk = JSON.parse(r.rk).map(i => { if (r.mode === 'money') { const x = slots.find(y => 'u' + y.user_id === i); return x ? c(x.id) : i; } return c(i); }); o.finAt = r.review_at || r.created; }
-  if (r.payouts) o.payouts = JSON.parse(r.payouts).map(p => ({ n: p.n, a: p.a / 100 }));
+  if (r.payouts) o.payouts = JSON.parse(r.payouts).map(p => ({ n: p.n, a: p.a / CUR[r.cur || 'USD'].scale }));
   if (mode === 'light' && !priv) { o.matches = []; o.ann = []; return o; }
   const pr = priv ? all('SELECT * FROM proofs WHERE code=? ORDER BY id', r.code) : [];
   o.matches = (d.matches || []).map((m, i) => ({ h: c(m.h), a: m.a ? c(m.a) : null, hs: m.hs, as: m.as, r: m.r, st: m.st, g: m.g, bye: m.bye, ev: m.ev, when: m.when, proofs: pr.filter(p => p.midx === i).map(p => ({ t: p.type, v: p.val, by: p.author, d: fmtD(p.created) })) }));
@@ -224,7 +237,7 @@ function addMember(code, u, paid) {
 }
 function refund(code, uid, why) {
   const m = get('SELECT * FROM members WHERE code=? AND user_id=?', code, uid), r = get('SELECT * FROM leagues WHERE code=?', code);
-  if (m && m.paid && r.mode === 'money') move('league:' + code, 'user:' + uid, r.fee, 'refund', code, why + ' (' + code + ')');
+  if (m && m.paid && r.mode === 'money') move(LA(code, r.cur), UA(uid, r.cur), r.fee, 'refund', code, why + ' (' + code + ')');
   run('UPDATE slots SET user_id=NULL WHERE code=? AND user_id=?', code, uid);
   run('DELETE FROM members WHERE code=? AND user_id=?', code, uid);
 }
@@ -232,14 +245,14 @@ function release(code) {   // runs ONLY from the timer: nobody (not even the adm
   return tx(() => {
     const r = get('SELECT * FROM leagues WHERE code=?', code);
     if (!r || r.status !== 'review' || r.review_at > now() || get('SELECT COUNT(*) c FROM complaints WHERE code=? AND resolved=0', code).c) return false;
-    const pot = bal('league:' + code), rk = JSON.parse(r.rk).filter(i => /^u\d+$/.test(i));
+    const pot = bal(LA(code, r.cur)), rk = JSON.parse(r.rk).filter(i => /^u\d+$/.test(i));
     const fee = Math.floor(pot * 0.01), net = pot - 2 * fee, sh = [50, 30, 20].slice(0, Math.min(3, rk.length)), tot = sh.reduce((a, b) => a + b, 0);
     const pay = sh.map((s, i) => ({ u: +rk[i].slice(1), a: Math.floor(net * s / tot), n: i + 1 }));
     if (pay.length) pay[0].a += net - pay.reduce((a, p) => a + p.a, 0);
     const out = [], d = JSON.parse(r.data), name = u => (get('SELECT display FROM members WHERE code=? AND user_id=?', code, u) || {}).display || 'Player';
-    for (const p of pay) { move('league:' + code, 'user:' + p.u, p.a, 'prize', code, 'Prize #' + p.n + ': ' + d.n); out.push({ n: p.n + '. ' + name(p.u), a: p.a }); }
-    move('league:' + code, 'user:' + r.admin_id, fee, 'admin_fee', code, 'Admin fee 1%: ' + d.n); out.push({ n: 'League admin (1%)', a: fee });
-    move('league:' + code, 'platform', bal('league:' + code), 'platform_fee', code, 'Platform fee 1%: ' + d.n); out.push({ n: 'Platform (1%)', a: fee });
+    for (const p of pay) { move(LA(code, r.cur), UA(p.u, r.cur), p.a, 'prize', code, 'Prize #' + p.n + ': ' + d.n); out.push({ n: p.n + '. ' + name(p.u), a: p.a }); }
+    move(LA(code, r.cur), UA(r.admin_id, r.cur), fee, 'admin_fee', code, 'Admin fee 1%: ' + d.n); out.push({ n: 'League admin (1%)', a: fee });
+    move(LA(code, r.cur), PLT(r.cur), bal(LA(code, r.cur)), 'platform_fee', code, 'Platform fee 1%: ' + d.n); out.push({ n: 'Platform (1%)', a: fee });
     run("UPDATE leagues SET status='finished',payouts=? WHERE code=?", JSON.stringify(out), code); return true;
   });
 }
@@ -248,8 +261,9 @@ setInterval(() => { try { all("SELECT code FROM leagues WHERE status='review' AN
 // ---- routes ----
 const routes = [];
 const R = (m, p, fn, auth = true) => routes.push({ m, re: new RegExp('^' + p.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn, auth });
-const meOut = u => ({ id: u.id, name: u.name, email: u.email, hasPin: !!u.pin, sig: u.sig_at ? { n: u.sig_name, d: fmtD(u.sig_at) } : null, balance: bal('user:' + u.id) / 100,
-  tx: all('SELECT * FROM ledger WHERE account=? ORDER BY id DESC LIMIT 60', 'user:' + u.id).map(t => ({ t: t.note, a: t.cents / 100, m: t.kind, d: fmtD(t.created) })) });
+const meOut = u => { const usd = bal(UA(u.id, 'USD')) / 100, tzs = bal(UA(u.id, 'TZS'));
+  return { id: u.id, name: u.name, email: u.email, country: u.country || '', currency: u.country === 'TZ' ? 'TZS' : 'USD', hasPin: !!u.pin, sig: u.sig_at ? { n: u.sig_name, d: fmtD(u.sig_at) } : null, balance: usd, balances: { USD: usd, TZS: tzs },
+    tx: all('SELECT * FROM ledger WHERE account IN (?,?) ORDER BY id DESC LIMIT 60', UA(u.id, 'USD'), UA(u.id, 'TZS')).map(t => { const c = curOf(t.account); return { t: t.note, a: t.cents / CUR[c].scale, m: t.kind, d: fmtD(t.created), cur: c }; }) }; };
 R('GET', '/api/health', c => ({ ok: true, payments: methodsList().map(x => x.id), paypal: PP ? (PPBASE.includes('sandbox') ? 'sandbox' : 'live') : 'off', aiLogos: !!OAI_KEY, version: VERSION, returnUrlBase: BASE || (String(c.req.headers['x-forwarded-proto'] || 'http').split(',')[0] + '://' + c.req.headers.host), support: !!SUPPORT, production: PROD }), false);
 R('POST', '/api/signup', c => {
   if (!AUTH_LOCAL) throw new HttpErr(404, 'Use the sign-in page'); limit(c.ip); const e = str(c.b.email, 120).toLowerCase(), n = str(c.b.name, 40), p = String(c.b.password || '');
@@ -277,6 +291,14 @@ R('POST', '/api/sign', c => {
   const n = str(c.b.name, 60); if (n.length < 3 || !c.b.agree) throw new HttpErr(400, 'Type your full name and accept the agreement');
   run('UPDATE users SET sig_name=?,sig_at=? WHERE id=?', n, now(), c.u.id); return meOut(get('SELECT * FROM users WHERE id=?', c.u.id));
 });
+R('POST', '/api/profile', c => {
+  const cc = String(c.b.country || '').toUpperCase(); if (!/^[A-Z]{2}$/.test(cc)) throw new HttpErr(400, 'Choose a country');
+  if (c.u.country && c.u.country !== cc) {   // changing country after money moved could be used to join the wrong leagues
+    const used = get('SELECT 1 x FROM ledger WHERE account IN (?,?) LIMIT 1', UA(c.u.id, 'USD'), UA(c.u.id, 'TZS')), inMoney = get("SELECT 1 x FROM members m JOIN leagues l ON l.code=m.code WHERE m.user_id=? AND l.mode='money' LIMIT 1", c.u.id);
+    if (used || inMoney) throw new HttpErr(400, 'Your country cannot be changed after you have used money in the app. Contact support.');
+  }
+  run('UPDATE users SET country=? WHERE id=?', cc, c.u.id); return meOut(get('SELECT * FROM users WHERE id=?', c.u.id));
+});
 R('POST', '/api/pin', c => {
   const p = String(c.b.pin || ''); if (!/^\d{4}$/.test(p)) throw new HttpErr(400, 'PIN must be 4 digits');
   if (c.u.pin) checkPin(c.u, c.b.current);
@@ -290,7 +312,7 @@ async function flwConfirm(ref) {   // asks Flutterwave directly (never trusts th
   const r = await fetch(FLW_BASE + '/transactions/verify_by_reference?tx_ref=' + encodeURIComponent(ref), { headers: { Authorization: 'Bearer ' + FLW } });
   const j = await r.json().catch(() => ({})), d = j && j.data;
   if (!r.ok || j.status !== 'success' || !d || d.status !== 'successful' || d.tx_ref !== ref || d.currency !== row.currency || Number(d.amount) + 0.01 < row.amount) return false;
-  tx(() => { const x = get('SELECT status FROM deposits WHERE ref=?', ref); if (x.status === 'paid') return; run("UPDATE deposits SET status='paid' WHERE ref=?", ref); move('ext', 'user:' + row.user_id, row.usd, 'deposit', ref, 'Deposit (' + (row.currency === 'TZS' ? 'mobile money' : 'card') + ')'); });
+  tx(() => { const x = get('SELECT status FROM deposits WHERE ref=?', ref); if (x.status === 'paid') return; run("UPDATE deposits SET status='paid' WHERE ref=?", ref); { const w = row.wallet || 'USD'; move(EXT(w), UA(row.user_id, w), row.usd, 'deposit', ref, 'Deposit (' + (w === 'TZS' ? 'TSh wallet' : row.currency === 'TZS' ? 'mobile money' : 'card') + ')'); } });
   if (row.save && d.card && d.card.token) keepMethod(row.user_id, 'flutterwave', 'card', (d.card.type || 'Card') + ' •••• ' + (d.card.last_4digits || '????') + (d.card.expiry ? ' (exp ' + d.card.expiry + ')' : ''), d.card.token, { country: String(d.card.country || '').split(' ').pop() });
   return true;
 }
@@ -312,10 +334,12 @@ async function ppConfirm(ref) {   // captures the approved order (or reads it if
   if (row.save && vt && vt.id && vt.status === 'VAULTED') keepMethod(row.user_id, 'paypal', 'paypal', 'PayPal ' + (pv.email_address || ''), vt.id, {});
   return true;
 }
-R('GET', '/api/wallet/methods', () => ({ methods: methodsList() }), false);
+R('GET', '/api/wallet/methods', c => ({ methods: methodsList(new URL(c.req.url, 'http://x').searchParams.get('currency') === 'TZS' ? 'TZS' : 'USD') }), false);
 R('POST', '/api/wallet/deposit', async c => {
-  const newRef = () => 'ET-' + crypto.randomBytes(8).toString('hex');
-  if (c.b.saved) {   // one-tap payment with a method the provider stored for this user (PIN required)
+  const newRef = () => 'ET-' + crypto.randomBytes(8).toString('hex'), wallet = c.b.currency === 'TZS' ? 'TZS' : 'USD';
+  needCountry(c.u); if (wallet === 'TZS' && c.u.country !== 'TZ') throw new HttpErr(403, 'TSh wallets are for users in Tanzania');
+  if (c.b.saved) {
+    if (wallet === 'TZS') throw new HttpErr(400, 'Saved payment methods work for the USD wallet');   // one-tap payment with a method the provider stored for this user (PIN required)
     const sm = get('SELECT * FROM saved_methods WHERE id=? AND user_id=?', +c.b.saved, c.u.id); if (!sm) throw new HttpErr(404, 'Saved payment method not found');
     const a = cents(c.b.amount), amount = Math.ceil(a * (1 + FEE)) / 100, ref = newRef(); checkPin(c.u, c.b.pin);
     if (sm.provider === 'paypal' && PP) {
@@ -333,10 +357,10 @@ R('POST', '/api/wallet/deposit', async c => {
     }
     throw new HttpErr(503, 'This saved payment method is not available');
   }
-  const a = cents(c.b.amount), route = depositRoute(String(c.b.method || '')), gross = a * (1 + FEE), keep = c.b.save === true ? 1 : 0, origin = BASE || ((c.req.headers['x-forwarded-proto'] || 'http').split(',')[0] + '://' + c.req.headers.host);
+  const a = wallet === 'TZS' ? amt(c.b.amount, 'TZS') : cents(c.b.amount), route = depositRoute(String(c.b.method || ''), wallet), gross = a * (1 + FEE), keep = c.b.save === true ? 1 : 0, origin = BASE || ((c.req.headers['x-forwarded-proto'] || 'http').split(',')[0] + '://' + c.req.headers.host);
   if (route === 'flutterwave') {
-    const cur = c.b.method === 'mobile' ? 'TZS' : 'USD', amount = cur === 'USD' ? Math.ceil(gross) / 100 : Math.ceil(gross / 100 * RATE), ref = newRef();
-    run('INSERT INTO deposits(ref,user_id,usd,currency,amount,created,provider,save) VALUES(?,?,?,?,?,?,?,?)', ref, c.u.id, a, cur, amount, now(), 'flutterwave', cur === 'USD' ? keep : 0);
+    const cur = (wallet === 'TZS' || c.b.method === 'mobile') ? 'TZS' : 'USD', amount = cur === 'USD' ? Math.ceil(gross) / 100 : wallet === 'TZS' ? Math.ceil(gross) : Math.ceil(gross / 100 * RATE), ref = newRef();
+    run('INSERT INTO deposits(ref,user_id,usd,currency,amount,created,provider,save,wallet) VALUES(?,?,?,?,?,?,?,?,?)', ref, c.u.id, a, cur, amount, now(), 'flutterwave', cur === 'USD' ? keep : 0, wallet);
     const r = await fetch(FLW_BASE + '/payments', { method: 'POST', headers: { Authorization: 'Bearer ' + FLW, 'Content-Type': 'application/json' }, body: JSON.stringify({ tx_ref: ref, amount, currency: cur, redirect_url: origin + '/', customer: { email: c.u.email, name: c.u.name }, customizations: { title: 'EasyTournament wallet top-up' }, meta: { user_id: c.u.id } }) });
     const j = await r.json().catch(() => ({})); if (!r.ok || !j.data || !j.data.link) { console.error('Flutterwave could not create the payment:', r.status, JSON.stringify(j).slice(0, 600)); throw new HttpErr(502, 'The card payment could not be started. Check the Flutterwave settings on the server.'); } return { url: j.data.link };
   }
@@ -355,7 +379,7 @@ R('POST', '/api/wallet/deposit', async c => {
     const r = await fetch('https://api.stripe.com/v1/checkout/sessions', { method: 'POST', headers: { Authorization: 'Bearer ' + STRIPE, 'Content-Type': 'application/x-www-form-urlencoded' }, body });
     const j = await r.json(); if (!r.ok) throw new HttpErr(502, 'Payment provider error'); return { url: j.url };
   }
-  tx(() => move('ext', 'user:' + c.u.id, a, 'deposit', 'demo', 'Deposit (demo)')); return meOut(c.u);
+  tx(() => move(EXT(wallet), UA(c.u.id, wallet), a, 'deposit', 'demo', 'Deposit (demo)')); return meOut(c.u);
 });
 R('POST', '/api/paypal/webhook', async c => {
   if (!PP || !PPWH) throw new HttpErr(503, 'Webhook not configured'); const h = c.req.headers;
@@ -417,21 +441,23 @@ R('POST', '/api/stripe/webhook', c => {
   return { received: true };
 }, false);
 R('POST', '/api/wallet/withdraw', c => {
-  const a = cents(c.b.amount), m = str(c.b.method, 30), dest = str(c.b.dest, 80); if (!dest) throw new HttpErr(400, 'Enter where to send the money');
-  if (a < WD_MIN) throw new HttpErr(400, 'Minimum withdrawal is $5');
+  needCountry(c.u); const w = c.b.currency === 'TZS' ? 'TZS' : 'USD'; if (w === 'TZS' && c.u.country !== 'TZ') throw new HttpErr(403, 'TSh wallets are for users in Tanzania');
+  const a = w === 'TZS' ? amt(c.b.amount, 'TZS') : cents(c.b.amount), m = str(c.b.method, 30), dest = str(c.b.dest, 80); if (!dest) throw new HttpErr(400, 'Enter where to send the money');
+  if (a < CUR[w].wdMin) throw new HttpErr(400, 'Minimum withdrawal is ' + fmtM(CUR[w].wdMin, w));
   if (now() - c.u.created < WD_MIN_AGE) throw new HttpErr(403, 'New accounts can withdraw after 24 hours');
-  if (get('SELECT COALESCE(SUM(cents),0) s FROM withdrawals WHERE user_id=? AND created>?', c.u.id, now() - 864e5).s + a > WD_DAILY) throw new HttpErr(400, 'Daily withdrawal limit reached');
+  if (get('SELECT COALESCE(SUM(cents),0) s FROM withdrawals WHERE user_id=? AND created>? AND cur=?', c.u.id, now() - 864e5, w).s + a > (w === 'TZS' ? WD_DAILY_TZS : WD_DAILY)) throw new HttpErr(400, 'Daily withdrawal limit reached');
   checkPin(c.u, c.b.pin);
-  tx(() => { move('user:' + c.u.id, 'hold:withdraw', a, 'withdraw', 'pending', 'Withdrawal requested (' + m + ')'); run('INSERT INTO withdrawals(user_id,cents,method,dest,created) VALUES(?,?,?,?,?)', c.u.id, a, m, dest, now()); });
+  tx(() => { move(UA(c.u.id, w), HW(w), a, 'withdraw', 'pending', 'Withdrawal requested (' + m + ')'); run('INSERT INTO withdrawals(user_id,cents,method,dest,created,cur) VALUES(?,?,?,?,?,?)', c.u.id, a, m, dest, now(), w); });
   return meOut(c.u);
 });
 // leagues
 R('GET', '/api/leagues', c => all('SELECT * FROM leagues ORDER BY created DESC LIMIT 200').map(r => view(r, c.u.id, 'light')));
 R('POST', '/api/leagues', c => {
   needSigned(c.u); const n = str(c.b.n, 60); if (!n) throw new HttpErr(400, 'Enter a league name');
+  const scope = c.b.scope === 'tz' ? 'tz' : 'intl'; if (scope === 'tz' && c.u.country !== 'TZ') throw new HttpErr(403, 'Only players whose country is Tanzania can create a Tanzania-only league');
   let code; do { code = Array.from(crypto.randomBytes(5), x => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[x % 32]).join(''); } while (get('SELECT 1 x FROM leagues WHERE code=?', code));
   const d = { n, g: str(c.b.g, 40), d: str(c.b.d, 30), rules: str(c.b.rules, 600), fmt: ['league', 'group', 'ko', 'ffa'].includes(c.b.fmt) ? c.b.fmt : 'league', started: false, players: [], matches: [], ann: [] };
-  run('INSERT INTO leagues(code,admin_id,data,created) VALUES(?,?,?,?)', code, c.u.id, JSON.stringify(d), now());
+  run('INSERT INTO leagues(code,admin_id,data,created,cur,scope) VALUES(?,?,?,?,?,?)', code, c.u.id, JSON.stringify(d), now(), scope === 'tz' ? 'TZS' : 'USD', scope);
   return view(get('SELECT * FROM leagues WHERE code=?', code), c.u.id, 'full');
 });
 R('GET', '/api/leagues/:code', c => view(league(c.p.code, c.u.id), c.u.id, 'full'));
@@ -440,16 +466,17 @@ R('POST', '/api/leagues/:code', c => { const r = league(c.p.code, c.u.id, 'admin
   { const after = JSON.parse(get('SELECT data FROM leagues WHERE code=?', r.code).data); if ((after.ann || []).length > before) for (const m of all('SELECT user_id FROM members WHERE code=? AND user_id<>?', r.code, c.u.id)) notify(m.user_id, { title: '📢 ' + after.n, body: after.ann[0].t, url: '/?join=' + r.code, tag: 'ann-' + r.code }); } return view(get('SELECT * FROM leagues WHERE code=?', r.code), c.u.id, 'full'); });
 R('POST', '/api/leagues/:code/mode', c => {
   needSigned(c.u); const r = league(c.p.code, c.u.id, 'admin'); if (r.mode) throw new HttpErr(400, 'League type already chosen');
-  const money = c.b.mode === 'money', fee = money ? cents(c.b.fee) : 0; if (money) checkPin(c.u, c.b.pin);
-  tx(() => { run('UPDATE leagues SET mode=?,fee=? WHERE code=?', money ? 'money' : 'free', fee, r.code); addMember(r.code, c.u, money); if (money) move('user:' + c.u.id, 'league:' + r.code, fee, 'league_fee', r.code, 'League fee: ' + JSON.parse(r.data).n); });
+  const money = c.b.mode === 'money', fee = money ? amt(c.b.fee, r.cur || 'USD') : 0; if (money) { needCountry(c.u); if ((r.scope || 'intl') === 'tz' && c.u.country !== 'TZ') throw new HttpErr(403, 'This league is for players in Tanzania only'); checkPin(c.u, c.b.pin); }
+  tx(() => { run('UPDATE leagues SET mode=?,fee=? WHERE code=?', money ? 'money' : 'free', fee, r.code); addMember(r.code, c.u, money); if (money) move(UA(c.u.id, r.cur), LA(r.code, r.cur), fee, 'league_fee', r.code, 'League fee: ' + JSON.parse(r.data).n); });
   return view(get('SELECT * FROM leagues WHERE code=?', r.code), c.u.id, 'full');
 });
 R('POST', '/api/leagues/:code/join', c => {
   const r = league(c.p.code, c.u.id); if (!r.mode) throw new HttpErr(400, 'Registration is not open yet'); if (r.status !== 'open' || JSON.parse(r.data).started) throw new HttpErr(400, 'This league has already started');
   if (isMember(r.code, c.u.id)) throw new HttpErr(400, 'You already joined');
   if (!get('SELECT 1 x FROM slots WHERE code=? AND user_id IS NULL', r.code)) throw new HttpErr(400, r.mode === 'money' ? 'No open teams left in this league' : 'No open teams left. Ask the admin to add your team.');
-  if (r.mode === 'money') { needSigned(c.u); checkPin(c.u, c.b.pin); }
-  tx(() => { addMember(r.code, c.u, r.mode === 'money'); if (r.mode === 'money') move('user:' + c.u.id, 'league:' + r.code, r.fee, 'league_fee', r.code, 'League fee: ' + JSON.parse(r.data).n); });
+  if ((r.scope || 'intl') === 'tz' && c.u.country !== 'TZ') throw new HttpErr(403, 'This league is for players in Tanzania only. Set your country to Tanzania in Settings.');
+  if (r.mode === 'money') { needCountry(c.u); needSigned(c.u); checkPin(c.u, c.b.pin); }
+  tx(() => { addMember(r.code, c.u, r.mode === 'money'); if (r.mode === 'money') move(UA(c.u.id, r.cur), LA(r.code, r.cur), r.fee, 'league_fee', r.code, 'League fee: ' + JSON.parse(r.data).n); });
   return view(get('SELECT * FROM leagues WHERE code=?', r.code), c.u.id, 'full');
 });
 R('PATCH', '/api/leagues/:code/team', c => { const r = league(c.p.code, c.u.id, 'member'); if (!['open', 'active'].includes(r.status)) throw new HttpErr(400, 'Teams are locked'); if (r.mode) run('UPDATE slots SET logo=? WHERE code=? AND user_id=?', okLogo(c.b.logo), r.code, c.u.id); else run('UPDATE members SET team=?,logo=? WHERE code=? AND user_id=?', str(c.b.team, 30), okLogo(c.b.logo), r.code, c.u.id); return { ok: true }; });
@@ -579,14 +606,14 @@ function serveVideo(req, res, id) {
 const sup = c => { if (!SUPPORT || !eq(c.req.headers['x-support-key'] || '', SUPPORT)) throw new HttpErr(401, 'Support key required'); };
 R('GET', '/api/support/open', c => { sup(c); return { complaints: all('SELECT * FROM complaints WHERE resolved=0'), withdrawals: all("SELECT * FROM withdrawals WHERE status='pending'") }; }, false);
 R('GET', '/api/support/report', c => {
-  sup(c); const sm = l => get('SELECT COALESCE(SUM(cents),0) s FROM ledger WHERE account LIKE ?', l).s / 100;
-  return { users: get('SELECT COUNT(*) c FROM users').c, user_balances: sm('user:%'), league_escrow: sm('league:%'), platform_revenue: sm('platform'), pending_withdrawals: sm('hold:withdraw'), external_net: sm('ext'),
-    ledger_balanced: get('SELECT COALESCE(SUM(cents),0) s FROM ledger').s === 0, leagues_in_review: get("SELECT COUNT(*) c FROM leagues WHERE status='review'").c, open_complaints: get('SELECT COUNT(*) c FROM complaints WHERE resolved=0').c, pending_withdrawal_requests: get("SELECT COUNT(*) c FROM withdrawals WHERE status='pending'").c };
+  sup(c); const sm = (l, notTzs) => get('SELECT COALESCE(SUM(cents),0) s FROM ledger WHERE account LIKE ?' + (notTzs ? " AND account NOT LIKE '%@TZS'" : ''), l).s, one = cur => { const x = cur === 'TZS', k = CUR[cur].scale, a = l => x ? sm('%' + l + '%@TZS') : sm(l + '%', true); return { user_balances: a('user:') / k, league_escrow: a('league:') / k, platform_revenue: (x ? sm('platform@TZS') : sm('platform')) / k, pending_withdrawals: (x ? sm('hold:withdraw@TZS') : sm('hold:withdraw')) / k, external_net: (x ? sm('ext@TZS') : sm('ext')) / k }; };
+  const usd = one('USD'), tzs = one('TZS');
+  return { users: get('SELECT COUNT(*) c FROM users').c, ...usd, usd, tzs, ledger_balanced: get('SELECT COALESCE(SUM(cents),0) s FROM ledger').s === 0 && sm('%@TZS') === 0, leagues_in_review: get("SELECT COUNT(*) c FROM leagues WHERE status='review'").c, open_complaints: get('SELECT COUNT(*) c FROM complaints WHERE resolved=0').c, pending_withdrawal_requests: get("SELECT COUNT(*) c FROM withdrawals WHERE status='pending'").c };
 }, false);
 R('POST', '/api/support/complaints/:id/resolve', c => { sup(c); run('UPDATE complaints SET resolved=1 WHERE id=?', +c.p.id); return { ok: true }; }, false);
 R('POST', '/api/support/withdrawals/:id', c => {
   sup(c); const w = get("SELECT * FROM withdrawals WHERE id=? AND status='pending'", +c.p.id); if (!w) throw new HttpErr(404, 'Not found');
-  tx(() => { if (c.b.action === 'paid') { move('hold:withdraw', 'ext', w.cents, 'withdraw', 'paid', 'Withdrawal paid'); run("UPDATE withdrawals SET status='paid' WHERE id=?", w.id); } else { move('hold:withdraw', 'user:' + w.user_id, w.cents, 'refund', 'withdrawal', 'Withdrawal rejected: refunded'); run("UPDATE withdrawals SET status='rejected' WHERE id=?", w.id); } });
+  tx(() => { if (c.b.action === 'paid') { move(HW(w.cur || 'USD'), EXT(w.cur || 'USD'), w.cents, 'withdraw', 'paid', 'Withdrawal paid'); run("UPDATE withdrawals SET status='paid' WHERE id=?", w.id); } else { move(HW(w.cur || 'USD'), UA(w.user_id, w.cur || 'USD'), w.cents, 'refund', 'withdrawal', 'Withdrawal rejected: refunded'); run("UPDATE withdrawals SET status='rejected' WHERE id=?", w.id); } });
   return { ok: true };
 }, false);
 R('POST', '/api/support/leagues/:code/cancel', c => {
